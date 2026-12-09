@@ -1977,6 +1977,40 @@ fn right_tab_whose_text_does_not_fit_moves_to_the_next_line_with_it() {
     }
 }
 
+/// Measured in Word: in a Word 2013 document (compatibility mode 15) the text after a right or
+/// centre tab past the right margin ends at the right indent, with the tab's leader; a stop
+/// between the indent and the margin stays. In Word 2010 mode it ends at the stop.
+#[test]
+fn a_right_or_centre_tab_past_the_margin_ends_at_the_indent_from_word_2013() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let end_at = |mode: u32, align: TabAlign, indent_right: f32, pos: f32| {
+        let mut d = Document::from_text("Entry\t12");
+        d.settings.compat_mode = mode;
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+            p.tabs = Some(vec![TabStop { pos, align, leader: TabLeader::Dot }]);
+            p.indent_right = Some(indent_right);
+        })
+        .unwrap();
+        let l = lay(&d);
+        let para = l.pages[0].items.iter().find_map(|i| if let Placed::Lines { para, .. } = i { Some(para.clone()) } else { None }).unwrap();
+        assert_eq!(para.lines.len(), 1);
+        assert!(para.lines[0].leaders.iter().any(|(k, _)| *k == 5), "mode {mode} {align:?}: no leader");
+        l.caret(&Pos::body(0, 8)).unwrap().x
+    };
+    let end = |mode, align, indent_right| end_at(mode, align, indent_right, 500.0);
+    let near = |got: f32, want: f32, what: &str| assert!((got - want).abs() < 0.5, "{what}: the number ends at {got}, not {want}");
+    near(end(15, TabAlign::Right, 0.0), 540.0, "right tab, Word 2013");
+    near(end(15, TabAlign::Center, 0.0), 540.0, "centre tab, Word 2013");
+    near(end(15, TabAlign::Right, 36.0), 504.0, "right tab with a right indent, Word 2013");
+    near(end(14, TabAlign::Right, 0.0), 572.0, "right tab, Word 2010");
+    near(end_at(15, TabAlign::Right, 36.0, 450.0), 522.0, "right tab past the indent inside the margin, Word 2013");
+    // A stop inside the margin is the same in both modes.
+    near(end_at(15, TabAlign::Right, 0.0, 300.0), 372.0, "right tab inside the margin, Word 2013");
+    for align in [TabAlign::Right, TabAlign::Center] {
+        near(end_at(15, align, 0.0, 300.0), end_at(14, align, 0.0, 300.0), &format!("{align:?} tab inside the margin, Word 2013 and 2010"));
+    }
+}
+
 /// Measured in Word: leader dots are spaced by the dot's advance in whole 600-dpi pixels, sit on
 /// the page's grid of that pitch from the first place after the text before the tab, and stop at
 /// the last one that ends before the text after it.
@@ -5122,6 +5156,163 @@ fn a_section_starting_a_page_flushes_the_page_before_with_its_own_margins() {
 }
 
 #[test]
+fn footnotes_carried_onto_a_filler_page_keep_the_ending_sections_margins() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    // Section one (72 pt margins, 468 pt of text) ends with a footnote too long for its last
+    // page; section two starts on an odd or even page, with 144 pt and 36 pt margins (432 pt of
+    // text). The blank page put in between is section one's: the rest of the note on it and the
+    // continuation separator above it keep section one's margin and width (#5620).
+    let sep = |cont: bool| {
+        let mut p = wordcraft_doc::Paragraph::new();
+        p.props.space_after = Some(0.0);
+        p.insert_object(0, InlineObject::note_separator(cont), &Default::default()).unwrap();
+        Some(vec![wordcraft_doc::para_block(p)])
+    };
+    for (start, custom) in
+        [(SectionStart::OddPage, false), (SectionStart::EvenPage, false), (SectionStart::OddPage, true), (SectionStart::EvenPage, true)]
+    {
+        let tag = format!("{start:?}, document separators: {custom}");
+        // Section one ends on page 1 (odd start) or page 2 (even start): the next is the filler.
+        let even = start == SectionStart::EvenPage;
+        let mut d = Document::from_text(if even { "Intro\nSection one text.\nTwo" } else { "Section one text.\nTwo" });
+        let end = usize::from(even);
+        if even {
+            d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+        }
+        let id = footnote(&mut d, &Pos::body(end, 5), &"A long footnote that runs on and on. ".repeat(200));
+        d.para_mut(StoryRef::Body, &Path::top(end)).unwrap().section = Some(Box::new(SectionProps::default()));
+        d.last_section.start = start;
+        d.last_section.margin_left = 144.0;
+        d.last_section.margin_right = 36.0;
+        if custom {
+            d.footnote_separators =
+                wordcraft_doc::NoteSeparators { separator: sep(false), continuation_separator: sep(true), continuation_notice: None };
+        }
+        // A footnote of the following section, long enough to continue past its first page:
+        // its continuation separator must be restored to that section's own width.
+        let following = if custom {
+            Some(footnote(&mut d, &Pos::body(end + 1, 0), &"A long section-two footnote that runs on and on. ".repeat(200)))
+        } else {
+            None
+        };
+        let l = lay(&d);
+        let filler = end + 1;
+        assert_eq!(l.pages.get(filler).map(|p| p.section), Some(0), "{tag}: the blank page is section one's");
+        // The page after it still starts section two with section two's margins.
+        assert_eq!(l.pages.get(filler + 1).map(|p| (p.section, p.body.x)), Some((1, 144.0)), "{tag}: section two's first page");
+        if let Some(following) = following {
+            let pieces = note_pieces(&l, following);
+            assert_eq!(pieces.first().map(|p| p.0), Some(filler + 1), "{tag}: section-two note starts on section two's page");
+            let continuation_page = pieces.iter().find_map(|p| (p.0 > filler + 1).then_some(p.0)).expect("section-two note continues");
+            let rules: Vec<f32> = l.pages[continuation_page]
+                .items
+                .iter()
+                .filter_map(|it| if let Placed::Rule { x0, y0, x1, y1, .. } = it { (y0 == y1).then_some(x1 - x0) } else { None })
+                .collect();
+            assert!(rules.iter().any(|w| (w - 432.0).abs() < 0.01), "{tag}: section-two continuation separator: {rules:?}");
+        }
+        let page = &l.pages[filler];
+        let notes: Vec<(f32, f32)> = page
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { story: StoryRef::Part(n), x, para, l0, l1, .. } if *n == id => {
+                    let lines = para.lines.get(*l0..*l1).unwrap_or(&[]);
+                    let right = lines.iter().flat_map(|ln| (ln.c0..ln.c1).filter_map(|k| ln.cl_right(k))).fold(0.0f32, f32::max);
+                    Some((*x, *x + right))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!notes.is_empty(), "{tag}: the note continues onto the blank page");
+        for (x, right) in &notes {
+            assert!((x - 72.0).abs() < 0.01, "{tag}: the note sits at section one's margin, not {x}");
+            assert!(*right <= 540.01, "{tag}: the note stays inside section one's text, ends at {right}");
+        }
+        let rules: Vec<(f32, f32)> = page
+            .items
+            .iter()
+            .filter_map(|it| if let Placed::Rule { x0, y0, x1, y1, .. } = it { (y0 == y1).then_some((*x0, x1 - x0)) } else { None })
+            .collect();
+        assert!(
+            matches!(rules.as_slice(), [(x, w)] if (x - 72.0).abs() < 0.01 && (w - 468.0).abs() < 0.01),
+            "{tag}: section one's continuation separator, at its margin and across its text: {rules:?}"
+        );
+    }
+}
+
+#[test]
+fn footnotes_carried_onto_a_filler_page_keep_the_ending_sections_footnote_placement() {
+    use wordcraft_doc::section::{NotePos, NoteProps, SectionProps, SectionStart};
+    // Section one puts its footnotes beneath the text; section two (the default) puts
+    // them at the page bottom. The short rest of a note carried onto the blank page
+    // that puts section two on an odd page is section one's: it sits beneath that
+    // page's text, at its top, not down at the bottom where section two's placement
+    // would put it.
+    let mut d = Document::from_text("Section one text.\nTwo");
+    let id = footnote(&mut d, &Pos::body(0, 5), &"A long footnote that runs on and on. ".repeat(100));
+    let first = SectionProps { footnote_pr: NoteProps { pos: Some(NotePos::BeneathText), ..Default::default() }, ..Default::default() };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(first));
+    d.last_section.start = SectionStart::OddPage;
+    d.last_section.margin_left = 144.0;
+    d.last_section.margin_right = 36.0;
+    // Section two's own note, on its own page: the filler's placement swap must have
+    // been undone by then, or this note would sit beneath the text too.
+    let id2 = footnote(&mut d, &Pos::body(1, 0), "Section two's own note.");
+    let l = lay(&d);
+    let pieces = note_pieces(&l, id);
+    assert_eq!(pieces.len(), 2, "the note starts on section one's page and its rest carries onto the filler: {pieces:?}");
+    assert_eq!(pieces[1].0, 1, "the rest is on the filler page: {pieces:?}");
+    assert!(pieces[1].3 < 200.0, "the rest sits beneath the filler page's text (top {}), not at its bottom", pieces[1].3);
+    let own = note_pieces(&l, id2);
+    assert_eq!(own.len(), 1, "section two's short note fits on its own page: {own:?}");
+    assert_eq!(own[0].0, 2, "section two's note is on section two's page: {own:?}");
+    assert!(own[0].3 > 400.0, "section two's note sits at its page bottom (top {}), not beneath its text", own[0].3);
+}
+
+#[test]
+fn filler_page_separators_take_the_ending_sections_field_context() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    // The continuation separator on the blank page is the ending section's: SECTION
+    // and SECTIONPAGES fields in it count that section, not the following one —
+    // whose field context is already installed when the filler page is finished.
+    // Section two runs to three pages; section one has two (its text page and the
+    // filler, which is section one's page), so both counts differ by section.
+    let body = format!("Section one text.\n{}", "Three pages of section two text. ".repeat(450));
+    let mut d = Document::from_text(&body);
+    footnote(&mut d, &Pos::body(0, 5), &"A long footnote that runs on and on. ".repeat(100));
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(SectionProps::default()));
+    d.last_section.start = SectionStart::OddPage;
+    let field = |instr: &str| InlineObject::Field {
+        instr: instr.into(),
+        result: String::new(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    let mut cont = wordcraft_doc::Paragraph::new();
+    cont.props.space_after = Some(0.0);
+    cont.insert_object(0, field("SECTIONPAGES"), &Default::default()).unwrap();
+    cont.insert_object(0, field("SECTION"), &Default::default()).unwrap();
+    d.footnote_separators = wordcraft_doc::NoteSeparators {
+        separator: None,
+        continuation_separator: Some(vec![wordcraft_doc::para_block(cont)]),
+        continuation_notice: None,
+    };
+    let l = lay(&d);
+    assert_eq!(l.pages.get(1).map(|p| p.section), Some(0), "the blank page is section one's");
+    let text: String = flat(display::page_display(&d, &l.pages[1], &Default::default()))
+        .iter()
+        .filter_map(|i| if let display::Draw::Glyphs { text, .. } = i { Some(text.as_str()) } else { None })
+        .collect();
+    assert!(
+        text.starts_with("12"),
+        "the filler's separator counts the ending section (its number 1, then its 2 pages including the filler): {text:?}"
+    );
+}
+
+#[test]
 fn paragraph_marks_sit_past_text_running_the_other_way() {
     crate::test_fonts();
     // A left-to-right paragraph ending in Hebrew, and a right-to-left one ending in Latin: the
@@ -8050,6 +8241,110 @@ fn line_spacing_does_not_scale_pictures() {
     // it, not (picture + descent) x 1.15.
     assert!((line.height - (144.0 + 0.15 * natural)).abs() < 0.01, "line {} for a 144pt picture (text {natural})", line.height);
     assert!((line.baseline - line.top - 144.0).abs() < 0.01, "the picture stands on the baseline");
+}
+
+#[test]
+fn picture_auto_spacing_leading() {
+    use wordcraft_doc::props::LineSpacing;
+    // Word Mac: single, 1.15 and double spacing add only the font's extra leading.
+    for (multiple, manual_break) in [1.0, 1.15, 2.0].into_iter().flat_map(|m| [false, true].map(|b| (m, b))) {
+        let mut d = Document::from_text("");
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.line_spacing = Some(LineSpacing::Multiple(multiple));
+        let chr = wordcraft_doc::CharProps { font: Some("Arial".into()), size: Some(10.0), ..Default::default() };
+        p.insert_object(0, picture(144.0, 144.0, Default::default()), &chr).unwrap();
+        if manual_break {
+            p.insert_text(p.len(), &wordcraft_doc::para::LINE_BREAK.to_string(), &chr).unwrap();
+        }
+        let l = lay(&d);
+        let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+        let line = &para.lines[0];
+        assert_eq!(line.end, if manual_break { para::LineEnd::LineBreak } else { para::LineEnd::Para });
+        let style = &para.styles[para.clusters[0].style as usize];
+        let natural = style.ascent + style.descent;
+        let expected = (144.0 + natural * (multiple - 1.0)).max(natural * multiple);
+        assert!((line.height - expected).abs() < 0.01, "{multiple}: {} vs {expected}", line.height);
+        assert!((line.baseline - line.top - 144.0).abs() < 0.01, "the picture stands on the baseline");
+    }
+}
+
+/// A text box is no picture: a line of one, alone or beside a picture, keeps the font's descent
+/// below it like a line with text, multiple spacing adding its share of the font's height (#2454;
+/// a legacy check box sizes its line as text of its size, see
+/// `lowered_pictures_and_check_boxes_take_words_line_heights`).
+#[test]
+fn textbox_keeps_line_descent() {
+    use wordcraft_doc::props::LineSpacing;
+    let mut failures = Vec::new();
+    for multiple in [1.0, 1.15, 2.0] {
+        for with_picture in [false, true] {
+            let mut d = Document::from_text("");
+            let id = d.add_part(
+                wordcraft_doc::PartKind::TextBox,
+                vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Box text", Default::default()))],
+            );
+            let mut object = picture(90.0, 144.0, Default::default());
+            if let InlineObject::Shape { kind, story, .. } = &mut object {
+                *kind = wordcraft_doc::para::ShapeKind::TextBox;
+                *story = Some(id);
+            }
+            let chr = wordcraft_doc::CharProps { font: Some("Arial".into()), size: Some(10.0), ..Default::default() };
+            let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            p.props.line_spacing = Some(LineSpacing::Multiple(multiple));
+            p.insert_object(0, object, &chr).unwrap();
+            if with_picture {
+                p.insert_object(p.len(), picture(90.0, 144.0, Default::default()), &chr).unwrap();
+            }
+            let l = lay(&d);
+            let para = l.pages[0]
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Lines { story: StoryRef::Body, para, .. } => Some(para),
+                    _ => None,
+                })
+                .unwrap();
+            let line = &para.lines[0];
+            let style = &para.styles[para.clusters[0].style as usize];
+            let tallest = para.clusters.iter().map(|c| c.obj_h).fold(0.0f32, f32::max);
+            assert!(tallest > style.ascent, "the fixture must exceed the text ascent");
+            assert!(line.height.is_finite());
+            let natural = style.ascent + style.descent;
+            let expected = (tallest + style.descent + (multiple - 1.0) * natural).max(natural * multiple);
+            if (line.height - expected).abs() >= 0.01 {
+                failures.push(format!("picture={with_picture}, spacing={multiple}: {} vs {expected}", line.height));
+            }
+            assert!((line.baseline - line.top - tallest).abs() < 0.01);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn picture_skips_hidden_box() {
+    use wordcraft_doc::props::LineSpacing;
+    let mut d = Document::from_text("");
+    let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![]);
+    let mut anchor = picture(90.0, 144.0, wordcraft_doc::para::Float { hidden: true, ..Default::default() });
+    if let InlineObject::Shape { kind, story, .. } = &mut anchor {
+        *kind = wordcraft_doc::para::ShapeKind::TextBox;
+        *story = Some(id);
+    }
+    let chr = wordcraft_doc::CharProps { font: Some("Arial".into()), size: Some(10.0), ..Default::default() };
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.line_spacing = Some(LineSpacing::Multiple(1.0));
+    p.insert_object(0, anchor, &chr).unwrap();
+    p.insert_object(p.len(), picture(90.0, 144.0, Default::default()), &chr).unwrap();
+    let l = lay(&d);
+    let para = l.pages[0]
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Placed::Lines { story: StoryRef::Body, para, .. } => Some(para),
+            _ => None,
+        })
+        .unwrap();
+    assert!((para.lines[0].height - 144.0).abs() < 0.01, "hidden anchors take no font height");
 }
 
 #[test]
@@ -19232,6 +19527,41 @@ fn a_row_leaves_room_for_the_border_below_it() {
     }
 }
 
+#[test]
+fn labelled_picture_continuation() {
+    use wordcraft_doc::props::{LineSpacing, NumRef};
+    let mut heights = Vec::new();
+    for numbered in [false, true] {
+        let mut d = Document::new();
+        let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(10.0), ..Default::default() };
+        let mut p = Paragraph::with_text(&format!("Label{}", wordcraft_doc::para::LINE_BREAK), chr.clone());
+        p.props.line_spacing = Some(LineSpacing::Multiple(1.0));
+        if numbered {
+            p.props.numbering = Some(NumRef { num, level: 0 });
+        }
+        p.insert_object(p.len(), picture(144.0, 144.0, Default::default()), &chr).unwrap();
+        d.body = vec![wordcraft_doc::para_block(p)];
+        let l = lay(&d);
+        let para = l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { story: StoryRef::Body, para, .. } => Some(para),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(para.lines.len(), 2);
+        assert_eq!(para.label.is_some(), numbered);
+        assert_eq!(para.lines[0].end, LineEnd::LineBreak);
+        let line = &para.lines[1];
+        assert!((line.baseline - line.top - 144.0).abs() < 0.01);
+        heights.push(line.height);
+    }
+    println!("unlabelled/labelled continuation heights: {heights:?}");
+    assert!((heights[0] - heights[1]).abs() < 0.01, "the label is on the first line: {heights:?}");
+}
+
 /// A horizontal rule (VML `o:hr`) takes its whole line and is drawn across its share of it,
 /// placed by its alignment (Word, measured: 50 % centred, left, right). In a table cell it
 /// follows its column instead of widening the table.
@@ -22203,4 +22533,25 @@ fn a_frame_laid_out_again_keeps_its_equation_number() {
     let n = p1.len();
     p1.insert_object(n, eq("c=d#"), &Default::default()).unwrap();
     assert_eq!(equation_numbers(&lay(&d)), ["(1)", "(2)"]);
+}
+
+/// A Wingdings bullet stored as its bare code (`§` = 0xA7, as Microsoft's specification documents
+/// store it) draws Wingdings' small square, as in Word, not a section sign.
+#[test]
+fn bare_code_wingdings_bullet_draws_its_square() {
+    crate::test_fonts();
+    let mut d = Document::from_text("one");
+    let numbering = Arc::make_mut(&mut d.numbering);
+    let id = numbering.add_list(wordcraft_doc::ListKind::BulletChar('\u{A7}'));
+    for a in &mut numbering.abstracts {
+        if let Some(l) = a.levels.first_mut() {
+            l.chr.font = Some("Wingdings".into());
+        }
+    }
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 })).unwrap();
+    let l = lay(&d);
+    let label = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { para.label.clone() } else { None }).unwrap();
+    // The label reads as the standard character whether Wingdings is installed (which draws its
+    // own glyph at the private-use code, keeping Word's line height) or not.
+    assert_eq!(label.text, "\u{25AA}");
 }
